@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from tkinter import StringVar, filedialog
+from tkinter import StringVar, filedialog, messagebox
 from pathlib import Path
 
 import customtkinter as ctk
@@ -422,9 +422,15 @@ THR_MAP = {f"自動({NCPU}核)": 0, f"Auto ({NCPU})": 0} | {str(n): n for n in T
 UI = {
     "zh": {
         "title": "PhCut — PornHub 片頭切割",
-        "hint": "↓  把影片檔案或資料夾拖進來  ↓\n\n有片頭自動切、沒片頭不動",
+        "hint": "↓  把影片檔案或資料夾拖進來  ↓\n\n按「開始」後:有片頭自動切、沒片頭不動",
         "add": "加入檔案", "open": "開啟輸出資料夾", "clear": "清空清單",
         "re": "重切", "del": "刪除", "queue": "排隊中…", "lang_btn": "English",
+        "start": "開始", "pause": "暫停", "resume": "繼續", "stop": "停止",
+        "added": "已加入 {} 個檔案,按「開始」處理",
+        "paused_set": "暫停:處理完目前檔案後暫停", "paused_off": "已繼續",
+        "stopping": "停止:處理完目前檔案後停止",
+        "stopped": "已停止,剩 {} 個待處理", "fin": "完成", "list_empty": "清單是空的",
+        "closing_confirm": "還有檔案在處理,確定要退出?",
         "file": "檔案", "cut": "片頭", "stat": "狀態", "time": "耗時", "act": "動作",
         "open_f": "開啟", "noout": "找不到輸出檔",
         "prog": "處理中 {}/{}", "donet": "完成 {}/{}",
@@ -435,9 +441,15 @@ UI = {
     },
     "en": {
         "title": "PhCut — PornHub Intro Cutter",
-        "hint": "↓  Drop video files or folders here  ↓\n\nAuto-cuts intros, keeps files without one",
+        "hint": "↓  Drop video files or folders here  ↓\n\nPress “Start”: cuts intros, keeps files without one",
         "add": "Add Files", "open": "Open Output Folder", "clear": "Clear List",
         "re": "Recut", "del": "Delete", "queue": "Queued…", "lang_btn": "中文",
+        "start": "Start", "pause": "Pause", "resume": "Resume", "stop": "Stop",
+        "added": "Added {} files, press “Start”",
+        "paused_set": "Pause: will pause after current file", "paused_off": "Resumed",
+        "stopping": "Stop: will stop after current file",
+        "stopped": "Stopped, {} left in queue", "fin": "Done", "list_empty": "List is empty",
+        "closing_confirm": "Files are still processing. Quit anyway?",
         "file": "File", "cut": "Intro", "stat": "Status", "time": "Time", "act": "Actions",
         "open_f": "Open", "noout": "Output file not found",
         "prog": "Processing {}/{}", "donet": "Done {}/{}",
@@ -552,6 +564,9 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.rows: dict[str, dict] = {}
         self.total = self.done_n = 0
         self.out_dir: Path | None = None
+        self.pending: list[Path] = []        # 待「開始」的佇列(拖入不自動跑)
+        self.pause_flag = threading.Event()  # set=暫停(目前檔案跑完生效)
+        self.stop_flag = threading.Event()   # set=停止(目前檔案跑完生效)
 
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.pack(fill="x", padx=14, pady=(12, 0))
@@ -605,6 +620,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         bar.pack(fill="x", padx=14, pady=(4, 12))
         self.btn_add = ctk.CTkButton(bar, width=96, command=self.on_browse)
         self.btn_add.pack(side="left")
+        self.btn_start = ctk.CTkButton(bar, width=88, command=self.on_start)
+        self.btn_start.pack(side="left", padx=(8, 0))
+        self.btn_pause = ctk.CTkButton(bar, width=72, state="disabled", command=self.on_pause)
+        self.btn_pause.pack(side="left", padx=4)
+        self.btn_stop = ctk.CTkButton(bar, width=72, state="disabled", fg_color="#8e4440",
+                                      hover_color="#a4524c", command=self.on_stop)
+        self.btn_stop.pack(side="left")
         self.btn_out = ctk.CTkButton(bar, width=128, state="disabled", command=self.open_out)
         self.btn_out.pack(side="left", padx=8)
         self.btn_clear = ctk.CTkButton(bar, width=88, fg_color="transparent",
@@ -617,7 +639,14 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         _make_icon(self)  # 標題列/工作列圖示:橘底黑字 PH
         self.drop_target_register(DND_FILES)
         self.dnd_bind("<<Drop>>", lambda e: self.add_files(self.tk.splitlist(e.data)))
+        self.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.after(100, self.pump)
+
+    def on_closing(self) -> None:
+        if self.busy:
+            if not messagebox.askyesno("", UI[self.lang]["closing_confirm"], parent=self):
+                return
+        self.destroy()
 
     def _show_hint(self) -> None:
         self.list_frame.pack_forget()
@@ -637,6 +666,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.title(u["title"])
         self.hint.configure(text=u["hint"])
         self.btn_add.configure(text=u["add"])
+        self.btn_start.configure(text=u["start"])
+        self._set_busy_ui()
         self.btn_out.configure(text=u["open"])
         self.btn_clear.configure(text=u["clear"])
         self.btn_lang.configure(text=u["lang_btn"])
@@ -677,9 +708,6 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self.add_files(files)
 
     def add_files(self, raw) -> None:
-        if self.busy:
-            self.set_status("處理中,請等待…")
-            return
         videos: list[Path] = []
         for s in raw:
             p = Path(s)
@@ -691,60 +719,135 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if not videos:
             self.set_status("未找到影片檔")
             return
-        self._start_batch(videos)
+        new = [v for v in videos if str(v) not in self.rows and v not in self.pending]
+        for v in new:  # 只排隊+建列,按「開始」才處理(先建列,del_row 會清同名 pending)
+            self.add_row(str(v))
+            self.pending.append(v)
+        if new:
+            self.set_status(UI[self.lang]["added"].format(len(new)))
+        self._set_busy_ui()
+
+    def on_start(self) -> None:
+        if self.busy:
+            return
+        if not self.pending:
+            self.set_status(UI[self.lang]["list_empty"])
+            return
+        batch, self.pending = self.pending, []
+        self._start_batch(batch)
+
+    def on_pause(self) -> None:
+        if not self.busy:
+            return
+        u = UI[self.lang]
+        if self.pause_flag.is_set():
+            self.pause_flag.clear()
+            self.set_status(u["paused_off"])
+        else:
+            self.pause_flag.set()
+            self.set_status(u["paused_set"])
+        self._set_busy_ui()
+
+    def on_stop(self) -> None:
+        if not self.busy or self.stop_flag.is_set():
+            return
+        self.stop_flag.set()
+        self.set_status(UI[self.lang]["stopping"])
+        self.btn_stop.configure(state="disabled")
+
+    def _set_busy_ui(self) -> None:
+        u = UI[self.lang]
+        self.btn_start.configure(state="disabled" if self.busy else "normal")
+        self.btn_pause.configure(text=u["resume"] if self.pause_flag.is_set() else u["pause"],
+                                 state="normal" if self.busy else "disabled")
+        self.btn_stop.configure(state="normal" if (self.busy and not self.stop_flag.is_set())
+                                else "disabled")
 
     def _start_batch(self, videos: list[Path]) -> None:
         self.total, self.done_n = len(videos), 0
         self.pbar.set(0)
-        self.count_lbl.configure(text=f"0/{self.total}")
+        self.count_lbl.configure(text=UI[self.lang]["prog"].format(0, self.total))
         self.busy = True
+        self.pause_flag.clear()
+        self.stop_flag.clear()
         self.btn_out.configure(state="disabled")
+        self._set_busy_ui()
         threading.Thread(target=self.worker, args=(videos,), daemon=True).start()
 
     def worker(self, videos: list[Path]) -> None:
-        for v in videos:
-            self.queue.put(("add", str(v)))
+        rest: list[Path] = []
+        for i, v in enumerate(videos):
+            while self.pause_flag.is_set() and not self.stop_flag.is_set():
+                time.sleep(0.15)
+            if self.stop_flag.is_set():  # 停止:剩下的交回 pending
+                rest = videos[i:]
+                break
+            p = str(v)
+            self.queue.put(("start", p, i + 1))
             t0 = time.monotonic()
             info: dict = {}
             try:
                 if not probe_video(v):
                     res = "非影片,跳過"
                 else:
-                    res = process_one(v, lambda m, p=str(v): self.queue.put(("status", p, m)),
+                    res = process_one(v, lambda m, q=p: self.queue.put(("status", q, m)),
                                       self.enc_mode, self.thread_n, info)
             except Exception as e:  # noqa: BLE001
                 res = f"錯誤:{e}"
-            self.queue.put(("done", str(v), res, round(time.monotonic() - t0, 1),
+            self.queue.put(("done", p, res, round(time.monotonic() - t0, 1),
                             info.get("dst")))
-        self.queue.put(("idle",))
+        self.queue.put(("idle", [str(x) for x in rest]))
 
-    # ---------- 清單列 ----------
+    # ---------- 清單列(grid 欄位對齊表頭) ----------
     def add_row(self, path: str) -> None:
         self.del_row(path)
         u = UI[self.lang]
+        mono = ctk.CTkFont(family="Consolas", size=12)
         f = ctk.CTkFrame(self.list_frame, corner_radius=8)
         f.pack(fill="x", pady=3, padx=2)
-        # 按鈕先 pack 佔住右側;文字用 wraplength 換行,不會把按鈕挤出視窗
-        btn_del = ctk.CTkButton(f, text=u["del"], width=52, height=24, corner_radius=6,
-                                fg_color="#8e4440", hover_color="#a4524c", font=ctk.CTkFont(size=12),
-                                command=lambda p=path: self.del_row(p))
-        btn_del.pack(side="right", padx=(2, 6), pady=6)
+        ctk.CTkLabel(f, text="●", width=24, text_color=self.DIM,
+                     font=ctk.CTkFont(size=13)).grid(row=0, column=0, padx=(10, 2), pady=9)
+        ctk.CTkLabel(f, text=Path(path).name, width=296, anchor="w", justify="left",
+                     wraplength=290, font=ctk.CTkFont(size=13)).grid(row=0, column=1,
+                                                                      padx=2, pady=9)
+        cutl = ctk.CTkLabel(f, text="—", width=64, anchor="e", font=mono)
+        cutl.grid(row=0, column=2, padx=2, pady=9)
+        st = ctk.CTkLabel(f, text=u["queue"], width=216, anchor="w", justify="left",
+                          wraplength=210, text_color=self.DIM, font=ctk.CTkFont(size=12))
+        st.grid(row=0, column=3, padx=2, pady=9)
+        tl = ctk.CTkLabel(f, text="", width=56, anchor="e", font=mono)
+        tl.grid(row=0, column=4, padx=2, pady=9)
+        btn_open = ctk.CTkButton(f, text=u["open_f"], width=52, height=24, corner_radius=6,
+                                 font=ctk.CTkFont(size=12), state="disabled",
+                                 command=lambda q=path: self.open_row_out(q))
+        btn_open.grid(row=0, column=5, padx=(6, 2), pady=6)
         btn_re = ctk.CTkButton(f, text=u["re"], width=52, height=24, corner_radius=6,
                                font=ctk.CTkFont(size=12),
-                               command=lambda p=path: self.reprocess(p))
-        btn_re.pack(side="right", padx=2, pady=6)
-        ctk.CTkLabel(f, text=Path(path).name, width=370, anchor="w", justify="left",
-                     wraplength=356, font=ctk.CTkFont(size=13)).pack(side="left", padx=(10, 4), pady=9)
-        st = ctk.CTkLabel(f, text=u["queue"], width=280, anchor="w", justify="left",
-                          wraplength=268, text_color=self.DIM, font=ctk.CTkFont(size=12))
-        st.pack(side="left", padx=4, pady=9)
-        self.rows[path] = {"frame": f, "status": st, "btn_re": btn_re, "btn_del": btn_del}
+                               command=lambda q=path: self.reprocess(q))
+        btn_re.grid(row=0, column=6, padx=2, pady=6)
+        btn_del = ctk.CTkButton(f, text=u["del"], width=52, height=24, corner_radius=6,
+                                fg_color="#8e4440", hover_color="#a4524c",
+                                font=ctk.CTkFont(size=12),
+                                command=lambda q=path: self.del_row(q))
+        btn_del.grid(row=0, column=7, padx=(2, 6), pady=6)
+        self.rows[path] = {"frame": f, "status": st, "cut": cutl, "time": tl,
+                           "btn_re": btn_re, "btn_del": btn_del, "btn_open": btn_open}
         self._hide_hint()
+
+    def open_row_out(self, path: str) -> None:
+        """直接開該列的輸出檔(cut/ 內)."""
+        row = self.rows.get(path)
+        dst = row.get("dst") if row else None
+        if dst and Path(dst).exists():
+            os.startfile(dst)  # noqa: S606
+        else:
+            self.set_status(UI[self.lang]["noout"])
 
     def del_row(self, path: str) -> None:
         row = self.rows.pop(path, None)
         if row:
             row["frame"].destroy()
+        self.pending = [v for v in self.pending if str(v) != path]  # 尚未開始的也移除
         if not self.rows:
             self._show_hint()
 
@@ -764,6 +867,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.set_status(f"找不到原檔:{p.name}")
                 return
             p = cand
+        self.add_row(str(p))
         self._start_batch([p])
 
     def clear_rows(self) -> None:
@@ -772,6 +876,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             return
         for path in list(self.rows):
             self.del_row(path)
+        self.pending.clear()
         self.pbar.set(0)
         self.count_lbl.configure(text="")
         self.out_dir = None
@@ -787,41 +892,73 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         try:
             while True:
                 item = self.queue.get_nowait()
-                kind = item[0]
-                if kind == "add":
-                    self.add_row(item[1])
-                elif kind == "status":
-                    _, path, msg = item
-                    row = self.rows.get(path)
-                    if row:
-                        row["res"] = msg
-                        row["status"].configure(text=self.tr(msg))
-                elif kind == "done":
-                    _, path, res = item
-                    row = self.rows.get(path)
-                    if row:
-                        if res.startswith("已切"):
-                            color = self.OK_C
-                        elif "跳過" in res or "保留" in res:
-                            color = self.SKIP_C
-                        else:
-                            color = self.ERR_C
-                        row["res"] = res
-                        row["status"].configure(text=self.tr(res), text_color=color)
-                    if res.startswith("已切"):
-                        self.out_dir = Path(path).parent / "cut"
-                    self.done_n += 1
-                    if self.total:
-                        self.pbar.set(self.done_n / self.total)
-                        self.count_lbl.configure(text=f"{self.done_n}/{self.total}")
-                elif kind == "idle":
-                    self.busy = False
-                    self.set_status("完成")
-                    self.btn_out.configure(
-                        state="normal" if self.out_dir and self.out_dir.exists() else "disabled")
+                try:  # 單條訊息處理失敗不能殺掉整個 UI 事件迴圈
+                    self._handle(item)
+                except Exception as e:  # noqa: BLE001
+                    self.set_status(f"UI 錯誤:{e}")
         except queue.Empty:
             pass
         self.after(100, self.pump)
+
+    def _handle(self, item: tuple) -> None:
+        kind = item[0]
+        u = UI[self.lang]
+        if kind == "start":
+            _, path, idx = item
+            row = self.rows.get(path)
+            if row:
+                row["status"].configure(text=u["prog"].format(idx, self.total),
+                                        text_color=self.DIM)
+        elif kind == "status":
+            _, path, msg = item
+            row = self.rows.get(path)
+            if row:
+                row["res"] = msg
+                row["status"].configure(text=self.tr(msg))
+        elif kind == "done":
+            _, path, res, elapsed, dst = item
+            row = self.rows.get(path)
+            if row:
+                if res.startswith("已切"):
+                    color = self.OK_C
+                elif "跳過" in res or "保留" in res:
+                    color = self.SKIP_C
+                else:
+                    color = self.ERR_C
+                row["res"] = res
+                row["dst"] = dst
+                row["status"].configure(text=self.tr(res), text_color=color)
+                row["time"].configure(text=f"{elapsed}s")
+                if res.startswith("已切"):
+                    m = re.search(r"已切 ([\d.]+)s", res)
+                    if m:
+                        row["cut"].configure(text=m.group(1) + "s")
+                    if row.get("btn_open"):
+                        row["btn_open"].configure(state="normal")
+            if res.startswith("已切"):
+                self.out_dir = Path(path).parent / "cut"
+            self.done_n += 1
+            if self.total:
+                self.pbar.set(self.done_n / self.total)
+                self.count_lbl.configure(
+                    text=(u["donet"] if not self.busy else u["prog"]).format(
+                        self.done_n, self.total))
+        elif kind == "idle":
+            rest = item[1] if len(item) > 1 else []
+            self.busy = False
+            self.pending = [Path(p) for p in rest] + self.pending  # 停止:交回佇列
+            if rest:
+                self.set_status(u["stopped"].format(len(rest)))
+                self.count_lbl.configure(
+                    text=u["prog"].format(self.done_n, self.total))
+            else:
+                self.set_status(u["fin"])
+                if self.total:
+                    self.count_lbl.configure(
+                        text=u["donet"].format(self.done_n, self.total))
+            self._set_busy_ui()
+            self.btn_out.configure(
+                state="normal" if self.out_dir and self.out_dir.exists() else "disabled")
 
     def set_status(self, msg: str) -> None:
         self.statusbar.configure(text=self.tr(msg))
