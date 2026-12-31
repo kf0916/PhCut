@@ -667,6 +667,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.hint.configure(text=u["hint"])
         self.btn_add.configure(text=u["add"])
         self.btn_start.configure(text=u["start"])
+        self.btn_stop.configure(text=u["stop"])
         self._set_busy_ui()
         self.btn_out.configure(text=u["open"])
         self.btn_clear.configure(text=u["clear"])
@@ -760,7 +761,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.btn_start.configure(state="disabled" if self.busy else "normal")
         self.btn_pause.configure(text=u["resume"] if self.pause_flag.is_set() else u["pause"],
                                  state="normal" if self.busy else "disabled")
-        self.btn_stop.configure(state="normal" if (self.busy and not self.stop_flag.is_set())
+        self.btn_stop.configure(text=u["stop"],
+                                state="normal" if (self.busy and not self.stop_flag.is_set())
                                 else "disabled")
 
     def _start_batch(self, videos: list[Path]) -> None:
