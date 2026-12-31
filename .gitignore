@@ -1,0 +1,13 @@
+# 目錄內與 PhCut 無關的檔案一律不進版控(白名單制)
+/*
+!/.gitignore
+!/phcut.py
+!/PhCut.bat
+!/README.md
+!/啟動說明.md
+!/LICENSE
+!/phcut.ico
+build/
+dist/
+__pycache__/
+*.spec
