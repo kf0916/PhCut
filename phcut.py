@@ -31,9 +31,13 @@ CUT_MIN, CUT_MAX = 0.8, 8.0   # 片頭結束點合理範圍
 MIN_SCORE = 8.0           # scdet 分數門檻 (0-100)
 STABLE_GAP = 2.0          # 切換後須安穩幾秒才算正片開始
 
-# 暗場片頭(REC/PH community logo/贊助廣告,黑底淡入淡出無硬切)
-DARK_CUT_MAX = 12.0       # 暗場片頭最長可達(含廣告段)
-DW, DH, DFPS = 160, 90, 2  # 剖面抽樣尺寸/頻率
+# PH 制式片頭(REC點→播放鍵→PH community logo,黑底淡入淡出無硬切)
+# 政策(用戶定案 2027-01):只切到 logo 淡出點;後面頻道主自加的宣傳卡/廣告保留
+DW, DH, DFPS = 160, 90, 10  # 剖面抽樣尺寸/頻率
+PH_WIN = 4.5                # logo 尾段分析窗(秒)
+PH_ORG = 0.006              # PH橘像素占比門檻:logo 橘 0.8~3.5%,正片橘底 ≤0.6%
+PH_DARK_Y = 100.0           # logo 幀黑底低亮;更亮=已進正片/宣傳段
+PH_CUT_MIN, PH_CUT_MAX = 2.4, 3.7  # logo 消失點合理範圍(動畫時序固定,實測 3.08~3.10)
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
@@ -82,10 +86,10 @@ def _scdet_cut(path: Path) -> float | None:
 
 
 def _head_profile(path: Path) -> list[tuple[float, float, float]]:
-    """前 DETECT_WINDOW 秒每 1/DFPS 秒一樣本:[(t, 亮度均值, PH橘像素占比)]."""
+    """前 PH_WIN 秒每 1/DFPS 秒一樣本:[(t, 亮度均值, PH橘像素占比)]."""
     r = subprocess.run(
         ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
-         "-t", str(DETECT_WINDOW), "-i", str(path),
+         "-t", str(PH_WIN), "-i", str(path),
          "-vf", f"fps={DFPS},scale={DW}:{DH}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
         capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     fsz = DW * DH * 3
@@ -103,56 +107,58 @@ def _head_profile(path: Path) -> list[tuple[float, float, float]]:
     return out
 
 
-def _dark_intro_cut(path: Path) -> float | None:
-    """暗場片頭:黑底淡入淡出动画(REC/PH community/1win 廣告)scdet 零切換.
+def _ph_intro_cut(path: Path) -> float | None:
+    """PH 制式片頭結束點:REC→播放鍵→PH community logo 淡出,無硬切時 scdet 失明.
 
-    判據(2026-12 桌面 18 檔誤漏樣本 + 已驗收基準檔回歸定標):
-    - 首幀近黑(yavg<30):片頭從黑場起
-    - 正片起點 = 第一段 ≥2.5s 連續 yavg≥55 的亮段,且其後 8 秒內
-      無連續 2 樣本 <50(廣告中段常假亮:1win 段 7.0-7.5s 有暗谷)
-    - 起點前暗幀(yavg<30)比例 ≥0.7 且含 PH 橘 ≥0.3%(區隔「正片開場
-      就是暗場景」:無 logo 卡則橘占比≈0,不切)
+    判據(2026-12 桌面 18 檔 + 已驗收基準檔剖面定標):
+    - 首幀近黑(yavg<15):制式片頭從黑場起
+    - [0,1.5s)(REC/播放鍵)與 [1.5,3.2s)(logo)兩段都出現 PH 橘
+      (logo 橘峰 0.8~3.5%,正片橘底僅 ≤0.6%;兩段都要有才是制式動畫,
+      暗場景單一橘色物件誤報不了)
+    - 切點 = [1.5s, 3.7s] 內最後一個「橘≥門檻且黑底」樣本 + 0.15s
+      (動畫時序固定,驗收樣本橘末幀 3.0 → 切點 3.10 與硬切驗收值吻合)
+    - 切點後 0.2s 內不得再出現 logo 橘(淡出未完成則放棄)
     """
     fs = _head_profile(path)
-    if len(fs) < 10 or fs[0][1] >= 30:
+    if len(fs) < int(3.2 * DFPS) or fs[0][1] >= 15:
         return None
-    for i in range(4, len(fs)):
-        if not all(y >= 55 for _, y, _ in fs[i - 4:i + 1]):
+    if max((o for _, _, o in fs[:int(1.5 * DFPS)]), default=0) < PH_ORG:
+        return None
+    if max((o for _, _, o in fs[int(1.5 * DFPS):int(3.2 * DFPS)]), default=0) < PH_ORG:
+        return None
+    last = None
+    for t, y, o in fs:
+        if t < 1.5:
             continue
-        k = i - 4
-        t0 = fs[k][0]
-        if not (CUT_MIN <= t0 <= DARK_CUT_MAX):
-            continue
-        pre = fs[:k]
-        # 前段應多为「未進正片」幀(yavg<55):中段插廣告會夾亮段,
-        # 用 <30 算暗幀比例會被廣告拉低(Masturbating/Step Daughters 案)
-        if not pre or sum(1 for _, y, _ in pre if y < 55) / len(pre) < 0.6:
-            continue
-        # logo 卡會在多幀殘留橘(REC 點 + logo 各 1s+);單個橘色物件撐不起
-        if sum(1 for _, _, o in pre if o >= 0.002) < 3:
-            continue
-        dim = [y < 50 for _, y, _ in fs[k:min(len(fs), k + 16)]]
-        if any(dim[a] and dim[a + 1] for a in range(len(dim) - 1)):
-            continue
-        return t0
-    return None
+        if t > PH_CUT_MAX + 0.1:
+            break
+        if o >= PH_ORG and y < PH_DARK_Y:
+            last = t
+    if last is None or not PH_CUT_MIN <= last <= PH_CUT_MAX:
+        return None
+    cut = last + 1.0 / DFPS + 0.05
+    if any(o >= PH_ORG and y < PH_DARK_Y for t, y, o in fs if cut <= t < cut + 0.2):
+        return None
+    return cut
 
 
 def detect_intro_cut(path: Path) -> tuple[float, bool] | None:
-    """找片頭結束時間點;回傳 (切點, 是否暗場路徑),None 表示未發現片頭.
+    """找片頭結束時間點;回傳 (切點, 是否 logo 淡出路徑),None 表示未發現片頭.
 
-    兩路徑取較晚者:硬切刀可能在片頭中段(預告碎剪),暗場判定的才是正片起點;
-    暗場路徑切點已在亮段首幀,不需再做 logo 尾幀掃描(effective_cut 的
-    參考幀假設是 logo 幀,內用會把正片起點向後吃 2.5s).
+    制式片頭簽名在場時只切到 logo 淡出點(政策:頻道宣傳/廣告保留):
+    - 硬切點就在 logo 尾附近(片頭後直接進正片)→ 用硬切點(後接 effective_cut
+      做 logo 尾幀掃描,更準)
+    - 硬切點落在更後面(頻道宣傳段→正片的切換)→ 不追它,改用 logo 淡出點
+    制式簽名不在場(非黑底開頭等)→ 維持原 scdet 行為.
     """
     scut = _scdet_cut(path)
-    dcut = _dark_intro_cut(path)
-    if scut is not None and dcut is not None:
-        return (dcut, True) if dcut > scut else (scut, False)
+    pcut = _ph_intro_cut(path)
+    if pcut is not None:
+        if scut is not None and scut <= pcut + 0.4:
+            return scut, False
+        return pcut, True
     if scut is not None:
         return scut, False
-    if dcut is not None:
-        return dcut, True
     return None
 
 
