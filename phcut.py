@@ -31,6 +31,10 @@ CUT_MIN, CUT_MAX = 0.8, 8.0   # 片頭結束點合理範圍
 MIN_SCORE = 8.0           # scdet 分數門檻 (0-100)
 STABLE_GAP = 2.0          # 切換後須安穩幾秒才算正片開始
 
+# 暗場片頭(REC/PH community logo/贊助廣告,黑底淡入淡出無硬切)
+DARK_CUT_MAX = 12.0       # 暗場片頭最長可達(含廣告段)
+DW, DH, DFPS = 160, 90, 2  # 剖面抽樣尺寸/頻率
+
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
     # CREATE_NO_WINDOW:pythonw 下跑 ffmpeg/ffprobe 會閃 CMD 視窗,抑制掉
@@ -46,11 +50,12 @@ def probe_video(path: Path) -> bool:
     return r.returncode == 0 and r.stdout.strip() != ""
 
 
-def detect_intro_cut(path: Path) -> float | None:
-    """找片頭結束時間點;回傳 None 表示未發現片頭.
+def _scdet_cut(path: Path) -> float | None:
+    """硬切路徑:scdet 找片頭結束點.回傳 None 表未發現.
 
-    用 scdet filter 列出前 15 秒所有場景切換 (score/time 都在 stderr),
-    切點條件:分數夠高、落在合理範圍、之後 STABLE_GAP 秒無切換 (正片開頭是長鏡頭).
+    切點條件:分數夠高、落在合理範圍、之後 STABLE_GAP 秒無「同等級」切換.
+    同級=分數過門檻且距切點>0.15s;淡出伴隨的低分漣漪幀與 1 幀閃跳
+    (White T-shirt 3.10s 後 0.03s 的 7.2 分幀)不算,否則整段被否決.
     """
     r = _run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info",
               "-t", str(DETECT_WINDOW), "-i", str(path),
@@ -62,7 +67,11 @@ def detect_intro_cut(path: Path) -> float | None:
     for i, (t, s) in enumerate(changes):
         if s < MIN_SCORE or not (CUT_MIN <= t <= CUT_MAX):
             continue
-        nxt = changes[i + 1][0] if i + 1 < len(changes) else DETECT_WINDOW
+        nxt = DETECT_WINDOW
+        for t2, s2 in changes[i + 1:]:
+            if s2 >= MIN_SCORE and t2 > t + 0.15:
+                nxt = t2
+                break
         if nxt - t >= STABLE_GAP:
             candidates.append((s, t))
     if not candidates:
@@ -70,6 +79,81 @@ def detect_intro_cut(path: Path) -> float | None:
     # 取最早的穩定切點:PH logo 刀常在 3.1s,後方正片內的大切換(如黑屏轉正景)
     # 分數常更高,取最高分反而會多砍
     return min(candidates, key=lambda c: c[1])[1]
+
+
+def _head_profile(path: Path) -> list[tuple[float, float, float]]:
+    """前 DETECT_WINDOW 秒每 1/DFPS 秒一樣本:[(t, 亮度均值, PH橘像素占比)]."""
+    r = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+         "-t", str(DETECT_WINDOW), "-i", str(path),
+         "-vf", f"fps={DFPS},scale={DW}:{DH}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    fsz = DW * DH * 3
+    out: list[tuple[float, float, float]] = []
+    for i in range(len(r.stdout) // fsz):
+        buf = r.stdout[i * fsz:(i + 1) * fsz]
+        ys = org = 0
+        for j in range(0, fsz, 3):
+            red, g, b = buf[j], buf[j + 1], buf[j + 2]
+            ys += red * 299 + g * 587 + b * 114
+            if red > 170 and 90 < g < 200 and b < 90:  # PH logo/REC 橘 #ff9000
+                org += 1
+        n = fsz // 3
+        out.append((i / DFPS, ys / n / 1000.0, org / n))
+    return out
+
+
+def _dark_intro_cut(path: Path) -> float | None:
+    """暗場片頭:黑底淡入淡出动画(REC/PH community/1win 廣告)scdet 零切換.
+
+    判據(2026-12 桌面 18 檔誤漏樣本 + 已驗收基準檔回歸定標):
+    - 首幀近黑(yavg<30):片頭從黑場起
+    - 正片起點 = 第一段 ≥2.5s 連續 yavg≥55 的亮段,且其後 8 秒內
+      無連續 2 樣本 <50(廣告中段常假亮:1win 段 7.0-7.5s 有暗谷)
+    - 起點前暗幀(yavg<30)比例 ≥0.7 且含 PH 橘 ≥0.3%(區隔「正片開場
+      就是暗場景」:無 logo 卡則橘占比≈0,不切)
+    """
+    fs = _head_profile(path)
+    if len(fs) < 10 or fs[0][1] >= 30:
+        return None
+    for i in range(4, len(fs)):
+        if not all(y >= 55 for _, y, _ in fs[i - 4:i + 1]):
+            continue
+        k = i - 4
+        t0 = fs[k][0]
+        if not (CUT_MIN <= t0 <= DARK_CUT_MAX):
+            continue
+        pre = fs[:k]
+        # 前段應多为「未進正片」幀(yavg<55):中段插廣告會夾亮段,
+        # 用 <30 算暗幀比例會被廣告拉低(Masturbating/Step Daughters 案)
+        if not pre or sum(1 for _, y, _ in pre if y < 55) / len(pre) < 0.6:
+            continue
+        # logo 卡會在多幀殘留橘(REC 點 + logo 各 1s+);單個橘色物件撐不起
+        if sum(1 for _, _, o in pre if o >= 0.002) < 3:
+            continue
+        dim = [y < 50 for _, y, _ in fs[k:min(len(fs), k + 16)]]
+        if any(dim[a] and dim[a + 1] for a in range(len(dim) - 1)):
+            continue
+        return t0
+    return None
+
+
+def detect_intro_cut(path: Path) -> tuple[float, bool] | None:
+    """找片頭結束時間點;回傳 (切點, 是否暗場路徑),None 表示未發現片頭.
+
+    兩路徑取較晚者:硬切刀可能在片頭中段(預告碎剪),暗場判定的才是正片起點;
+    暗場路徑切點已在亮段首幀,不需再做 logo 尾幀掃描(effective_cut 的
+    參考幀假設是 logo 幀,內用會把正片起點向後吃 2.5s).
+    """
+    scut = _scdet_cut(path)
+    dcut = _dark_intro_cut(path)
+    if scut is not None and dcut is not None:
+        return (dcut, True) if dcut > scut else (scut, False)
+    if scut is not None:
+        return scut, False
+    if dcut is not None:
+        return dcut, True
+    return None
 
 
 def _frame_dur(path: Path) -> float:
@@ -269,6 +353,16 @@ def cut_reencode(src: Path, dst: Path, cut: float,
     return False
 
 
+def _stream_size(path: Path) -> tuple[int, int] | None:
+    r = _run(["ffprobe", "-hide_banner", "-loglevel", "error", "-select_streams", "v:0",
+              "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path)])
+    try:
+        w, _, h = r.stdout.strip().partition("x")
+        return int(w), int(h)
+    except ValueError:
+        return None
+
+
 def _first_bad_frame(src: Path, dst: Path, cut: float) -> tuple[int, float]:
     """逐幀 filter 差分:輸出第 i 幀 vs 源在 pts=cut+i 處的幀.
 
@@ -276,12 +370,16 @@ def _first_bad_frame(src: Path, dst: Path, cut: float) -> tuple[int, float]:
     不需推算被切掉的幀數(源自帶跳幀會讓推算騙人,Schoolgirl 案)。
     內容正確 → 從第 0 幀起 YAVG≈0 (sim≈1);開頭錯(切點偏/凍格) → 第 0 幀就崩。
     容忍壞幀(源自帶損壞處),回傳 (最早連續 6 幀 sim<0.5 的幀號, sim)。
+    多解析度拼接源(片頭段與正片段尺寸不同,More in my Onlyfans 案):
+    源側縮放到輸出尺寸再差分,否則 blend 參數不符直接报错。
     """
     win = 6.5  # 檢查輸出開頭 6.5 秒
+    size = _stream_size(dst)
+    scaletxt = f",scale={size[0]}:{size[1]}" if size else ""
     r = _run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
               "-i", str(src), "-i", str(dst),
               "-filter_complex",
-              f"[0:v]trim=start={cut:.6f}:duration={win},setpts=N/(25*TB)[a];"
+              f"[0:v]trim=start={cut:.6f}:duration={win},setpts=N/(25*TB){scaletxt}[a];"
               f"[1:v]setpts=N/(25*TB),trim=duration={win}[b];"
               "[a][b]blend=all_mode=difference,signalstats,"
               "metadata=print:key=lavfi.signalstats.YAVG:file=-[diff]",
@@ -380,9 +478,10 @@ def verify_output(src: Path, dst: Path, cut: float, baseline: int) -> bool:
 def process_one(src: Path, status, encoder: str = "auto", threads: int = 0,
                 info: dict | None = None) -> str:
     """處理單檔;回傳結果描述.status(msg) 更新 UI."""
-    cut = detect_intro_cut(src)
-    if cut is None:
+    det = detect_intro_cut(src)
+    if det is None:
         return "未發現片頭,保留"
+    cut, dark = det
 
     baseline = _decode_errors(src, cut)  # 原檔自帶的解碼錯誤基準
     base = src.parent
@@ -394,7 +493,9 @@ def process_one(src: Path, status, encoder: str = "auto", threads: int = 0,
         return p if not p.exists() else cut_dir / (Path(stem_suffix).stem + f"_{cut:.2f}" + Path(stem_suffix).suffix)
 
     status(f"片頭 {cut:.2f}s,切點後重編…")
-    cut_eff = effective_cut(src, cut)  # 實際下刀點:切換點+1幀,去掉 logo 尾幀
+    # 暗場切點已在正片亮段首幀;effective_cut 的參考幀假設(切點=logo 尾幀)
+    # 在此不成立,內用會把切點向後吃最多 2.5s 正片
+    cut_eff = cut if dark else effective_cut(src, cut)
     dst = None
     for cand, m in ((free_name(src.name), "mp4"), (free_name(src.stem + ".mkv"), "mkv")):
         if cut_reencode(src, cand, cut_eff, encoder, threads) and verify_output(src, cand, cut_eff, baseline):
